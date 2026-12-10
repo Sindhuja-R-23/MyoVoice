@@ -1,13 +1,14 @@
-
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebServer.h>
 #include <driver/i2s_std.h>
+#include <string.h>
+
+#include "emg_capture.h"
 #include "secrets.h"
 
 // =====================================
-// 1. WIFI SETTINGS
-// Credentials are stored locally in secrets.h (do not upload it).
+// 1. WIFI AND SERVER
 // =====================================
 
 WebServer server(80);
@@ -21,7 +22,7 @@ const int emgEnvPin = 35;
 const int emgRawPin = 34;
 
 // =====================================
-// 3. MAX98357A I2S SETTINGS
+// 3. I2S SPEAKER SETTINGS
 // =====================================
 
 #define I2S_BCLK 26
@@ -35,7 +36,45 @@ i2s_chan_handle_t txHandle = NULL;
 bool speakerReady = false;
 
 // =====================================
-// 4. AUDIO RECEIVE STATUS
+// 4. FREERTOS TASKS
+// =====================================
+
+TaskHandle_t captureTaskHandle = NULL;
+TaskHandle_t networkTaskHandle = NULL;
+TaskHandle_t audioTaskHandle = NULL;
+// EMG trace logging
+TaskHandle_t loggerTaskHandle = NULL;
+
+#define TRACE_QUEUE_LENGTH 512
+
+QueueHandle_t traceQueue = NULL;
+
+volatile uint32_t traceDroppedSamples = 0;
+
+const TickType_t EMG_SAMPLE_INTERVAL = pdMS_TO_TICKS(1);
+
+// =====================================
+// 5. AUDIO QUEUE
+// =====================================
+
+#define AUDIO_CHUNK_SIZE 512
+#define AUDIO_QUEUE_LENGTH 8
+
+struct AudioChunk {
+  size_t length;
+  uint8_t data[AUDIO_CHUNK_SIZE];
+};
+
+QueueHandle_t audioQueue = NULL;
+
+static uint8_t audioStaging[AUDIO_CHUNK_SIZE];
+static size_t audioStagingLength = 0;
+
+volatile bool audioPlaybackComplete = true;
+volatile bool audioPlaybackError = false;
+
+// =====================================
+// 6. AUDIO RECEIVE STATUS
 // =====================================
 
 bool audioReceiveOK = false;
@@ -45,7 +84,7 @@ size_t audioBytesReceived = 0;
 size_t audioExpectedBytes = 0;
 
 // =====================================
-// 5. INITIALIZE SPEAKER
+// 7. SPEAKER INITIALIZATION
 // =====================================
 
 void setupSpeaker() {
@@ -113,7 +152,7 @@ void setupSpeaker() {
 }
 
 // =====================================
-// 6. SENSOR ENDPOINT
+// 8. SENSOR HTTP ENDPOINT
 // =====================================
 
 void handleSensors() {
@@ -138,37 +177,134 @@ void handleSensors() {
 }
 
 // =====================================
-// 7. RAW AUDIO RECEIVE CALLBACK
+// 9. AUDIO QUEUE HELPER
+// =====================================
+
+bool enqueueAudioChunk(
+    const uint8_t *data,
+    size_t length
+) {
+
+  if (audioQueue == NULL ||
+      length == 0 ||
+      length > AUDIO_CHUNK_SIZE) {
+
+    return false;
+  }
+
+  AudioChunk chunk;
+
+  chunk.length = length;
+
+  memcpy(
+      chunk.data,
+      data,
+      length
+  );
+
+  return xQueueSend(
+      audioQueue,
+      &chunk,
+      portMAX_DELAY
+  ) == pdTRUE;
+}
+
+// =====================================
+// 10. AUDIO PLAYBACK TASK
+// =====================================
+
+void audioTask(void *parameter) {
+
+  AudioChunk chunk;
+
+  while (true) {
+
+    if (xQueueReceive(
+            audioQueue,
+            &chunk,
+            portMAX_DELAY) == pdTRUE) {
+
+      // End-of-audio marker
+      if (chunk.length == 0) {
+
+        audioPlaybackComplete = true;
+
+        Serial.println("AUDIO_PLAYBACK_FINISHED");
+
+        continue;
+      }
+
+      size_t offset = 0;
+
+      while (offset < chunk.length) {
+
+        size_t written = 0;
+
+        esp_err_t result = i2s_channel_write(
+            txHandle,
+            chunk.data + offset,
+            chunk.length - offset,
+            &written,
+            portMAX_DELAY
+        );
+
+        if (result != ESP_OK || written == 0) {
+
+          audioPlaybackError = true;
+
+          Serial.println("I2S audio write failed");
+
+          break;
+        }
+
+        offset += written;
+      }
+    }
+  }
+}
+
+// =====================================
+// 11. RAW AUDIO RECEIVE CALLBACK
 // =====================================
 
 void handleAudioRaw() {
-  Serial.println("RAW CALLBACK CALLED");
 
   HTTPRaw &raw = server.raw();
 
-  // A new audio request has started
+  // -----------------------------------
+  // START
+  // -----------------------------------
+
   if (raw.status == RAW_START) {
 
-    audioReceiveOK = true;
+    audioReceiveOK = false;
     audioReceiveComplete = false;
 
     audioBytesReceived = 0;
     audioExpectedBytes = 0;
 
+    audioStagingLength = 0;
+
     int contentLength = server.clientContentLength();
 
     if (!speakerReady ||
+        audioQueue == NULL ||
         contentLength <= 0 ||
         contentLength > MAX_AUDIO_BYTES ||
-        (contentLength % 2 != 0)) {
+        (contentLength % 2 != 0) ||
+        !audioPlaybackComplete) {
 
-      audioReceiveOK = false;
+      Serial.println("Invalid or busy audio request");
 
-      Serial.println("Invalid audio request");
       return;
     }
 
     audioExpectedBytes = (size_t)contentLength;
+
+    audioPlaybackError = false;
+    audioPlaybackComplete = false;
+
+    audioReceiveOK = true;
 
     Serial.println("AUDIO_RECEIVE_STARTED");
 
@@ -178,62 +314,112 @@ void handleAudioRaw() {
     );
   }
 
-  // Incoming audio data
+  // -----------------------------------
+  // RECEIVE AUDIO
+  // -----------------------------------
+
   else if (raw.status == RAW_WRITE) {
 
     if (!audioReceiveOK) {
       return;
     }
 
-    size_t offset = 0;
+    for (size_t i = 0; i < raw.currentSize; i++) {
 
-    // Ensure the complete chunk is written to I2S
-    while (offset < raw.currentSize) {
+      audioStaging[audioStagingLength++] = raw.buf[i];
 
-      size_t written = 0;
+      if (audioStagingLength == AUDIO_CHUNK_SIZE) {
 
-      esp_err_t result = i2s_channel_write(
-          txHandle,
-          raw.buf + offset,
-          raw.currentSize - offset,
-          &written,
-          portMAX_DELAY
-      );
+        if (!enqueueAudioChunk(
+                audioStaging,
+                audioStagingLength)) {
 
-      if (result != ESP_OK || written == 0) {
+          audioReceiveOK = false;
 
-        audioReceiveOK = false;
+          Serial.println("Audio queue failed");
 
-        Serial.println("I2S audio write failed");
-        return;
+          return;
+        }
+
+        audioStagingLength = 0;
       }
-
-      offset += written;
     }
 
     audioBytesReceived += raw.currentSize;
   }
 
-  // All audio data has arrived
+  // -----------------------------------
+  // END
+  // -----------------------------------
+
   else if (raw.status == RAW_END) {
+
+    if (!audioReceiveOK ||
+        audioBytesReceived != audioExpectedBytes ||
+        audioStagingLength % 2 != 0) {
+
+      audioReceiveOK = false;
+
+      Serial.println("Incomplete audio data");
+
+      return;
+    }
+
+    // Queue the final partial chunk.
+    if (audioStagingLength > 0) {
+
+      if (!enqueueAudioChunk(
+              audioStaging,
+              audioStagingLength)) {
+
+        audioReceiveOK = false;
+
+        Serial.println("Final audio chunk failed");
+
+        return;
+      }
+
+      audioStagingLength = 0;
+    }
+
+    // Send end marker.
+    AudioChunk endMarker;
+    endMarker.length = 0;
+
+    if (xQueueSend(
+            audioQueue,
+            &endMarker,
+            portMAX_DELAY) != pdTRUE) {
+
+      audioReceiveOK = false;
+
+      Serial.println("Audio end marker failed");
+
+      return;
+    }
 
     audioReceiveComplete = true;
 
     Serial.println("AUDIO_RECEIVE_FINISHED");
   }
 
-  // Request was interrupted
+  // -----------------------------------
+  // ABORT
+  // -----------------------------------
+
   else if (raw.status == RAW_ABORTED) {
 
     audioReceiveOK = false;
     audioReceiveComplete = false;
+
+    audioStagingLength = 0;
 
     Serial.println("AUDIO_RECEIVE_ABORTED");
   }
 }
 
 // =====================================
-// 8. AUDIO HTTP RESPONSE HANDLER
+// 12. AUDIO HTTP RESPONSE
 // =====================================
 
 void handleAudio() {
@@ -265,22 +451,17 @@ void handleAudio() {
     return;
   }
 
-  Serial.println("AUDIO_PLAYED");
-
-  Serial.printf(
-      "Received bytes: %u\n",
-      (unsigned)audioBytesReceived
-  );
+  Serial.println("AUDIO_QUEUED");
 
   server.send(
       200,
       "text/plain",
-      "AUDIO_PLAYED"
+      "AUDIO_QUEUED"
   );
 }
 
 // =====================================
-// 9. WIFI CONNECTION
+// 13. WIFI CONNECTION
 // =====================================
 
 void connectWiFi() {
@@ -309,34 +490,137 @@ void connectWiFi() {
 }
 
 // =====================================
-// 10. SETUP
+// 14. EMG CAPTURE TASK
+// =====================================
+
+void captureTask(void *parameter) {
+
+  emgCaptureBegin(
+      emgRawPin,
+      emgEnvPin
+  );
+
+  TickType_t lastWakeTime = xTaskGetTickCount();
+
+  while (true) {
+
+    emgCaptureSample();
+    EMGSample latestSample;
+
+if (emgCopyBuffer(&latestSample, 1) == 1) {
+  if (xQueueSend(traceQueue, &latestSample, 0) != pdTRUE) {
+    traceDroppedSamples++;
+  }
+}
+
+    vTaskDelayUntil(
+        &lastWakeTime,
+        EMG_SAMPLE_INTERVAL
+    );
+  }
+}
+// EMG trace logger task
+void loggerTask(void *parameter) {
+  EMGSample sample;
+
+  Serial.println("TRACE_START");
+  Serial.println("index,timestamp_us,raw,env");
+
+  while (true) {
+    if (xQueueReceive(traceQueue, &sample, portMAX_DELAY) == pdTRUE) {
+      Serial.printf(
+        "%lu,%lu,%u,%u\n",
+        (unsigned long)sample.sampleIndex,
+        (unsigned long)sample.timestampUs,
+        sample.rawValue,
+        sample.envValue
+      );
+    }
+  }
+}
+// =====================================
+// 15. NETWORK TASK
+// =====================================
+
+void networkTask(void *parameter) {
+
+  while (true) {
+
+    server.handleClient();
+
+    vTaskDelay(pdMS_TO_TICKS(2));
+  }
+}
+
+// =====================================
+// 16. SETUP
 // =====================================
 
 void setup() {
 
-  Serial.begin(115200);
+ Serial.begin(460800);
 
   analogReadResolution(12);
+  // Create EMG trace queue
+traceQueue = xQueueCreate(
+    TRACE_QUEUE_LENGTH,
+    sizeof(EMGSample)
+);
 
-  // Initialize speaker
+if (traceQueue == NULL) {
+  Serial.println("Trace queue creation failed");
+}
+
+  // Initialize speaker.
   setupSpeaker();
 
-  // Connect Wi-Fi
+  // Create audio queue.
+  if (speakerReady) {
+
+    audioQueue = xQueueCreate(
+        AUDIO_QUEUE_LENGTH,
+        sizeof(AudioChunk)
+    );
+
+    if (audioQueue == NULL) {
+
+      Serial.println("Audio queue creation failed");
+
+    } else {
+
+      BaseType_t result = xTaskCreate(
+          audioTask,
+          "Audio Playback",
+          4096,
+          NULL,
+          2,
+          &audioTaskHandle
+      );
+
+      if (result != pdPASS) {
+
+        Serial.println("Audio task creation failed");
+
+        vQueueDelete(audioQueue);
+
+        audioQueue = NULL;
+      }
+    }
+  }
+
+  // Connect Wi-Fi.
   connectWiFi();
 
-  // Enable raw request-body handling
   server.collectAllHeaders();
 
-  // Sensor endpoint
+  // Sensor endpoint.
   server.on(
       "/sensors",
       HTTP_GET,
       handleSensors
   );
 
-  // Audio endpoint:
-  // First function sends the HTTP response.
-  // Second function receives the raw binary audio.
+  // Audio endpoint.
   server.on(
       "/audio",
       HTTP_POST,
@@ -344,7 +628,7 @@ void setup() {
       handleAudioRaw
   );
 
-  // Root endpoint
+  // Root endpoint.
   server.on("/", HTTP_GET, []() {
 
     server.send(
@@ -357,28 +641,56 @@ void setup() {
   server.begin();
 
   Serial.println("MYOVOICE_SERVER_READY");
+  // Start EMG trace logger task
+if (traceQueue != NULL) {
+  BaseType_t loggerResult = xTaskCreate(
+      loggerTask,
+      "EMG Logger",
+      4096,
+      NULL,
+      1,
+      &loggerTaskHandle
+  );
+
+  if (loggerResult != pdPASS) {
+    Serial.println("Logger task creation failed");
+  }
+}
+
+  // Start EMG capture task.
+  BaseType_t captureResult = xTaskCreate(
+      captureTask,
+      "EMG Capture",
+      4096,
+      NULL,
+      3,
+      &captureTaskHandle
+  );
+
+  if (captureResult != pdPASS) {
+    Serial.println("EMG capture task creation failed");
+  }
+
+  // Start network task.
+  BaseType_t networkResult = xTaskCreate(
+      networkTask,
+      "Network",
+      4096,
+      NULL,
+      2,
+      &networkTaskHandle
+  );
+
+  if (networkResult != pdPASS) {
+    Serial.println("Network task creation failed");
+  }
 }
 
 // =====================================
-// 11. MAIN LOOP
+// 17. MAIN LOOP
 // =====================================
 
 void loop() {
 
-  server.handleClient();
-
-  int throat = analogRead(throatPin);
-  int emgEnv = analogRead(emgEnvPin);
-  int emgRaw = analogRead(emgRawPin);
-
-  Serial.print("THROAT:");
-  Serial.print(throat);
-
-  Serial.print(" | EMG_ENV:");
-  Serial.print(emgEnv);
-
-  Serial.print(" | EMG_RAW:");
-  Serial.println(emgRaw);
-
-  delay(100);
+  vTaskDelay(pdMS_TO_TICKS(1000));
 }
