@@ -9,13 +9,14 @@ struct EMGSample {
     uint32_t timestampUs;
     uint16_t rawValue;
     uint16_t envValue;
+    uint16_t throatValue;
 };
 
 // Fixed-size pre-trigger buffer
 #define EMG_BUFFER_SIZE 256
 
 // Initialize EMG capture
-void emgCaptureBegin(int rawPin, int envPin);
+void emgCaptureBegin(int rawPin, int envPin, int throatPin);
 
 // Capture one EMG sample
 void emgCaptureSample();

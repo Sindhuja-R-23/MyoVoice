@@ -3,6 +3,7 @@
 // EMG sensor pins
 static int rawPin = 34;
 static int envPin = 35;
+static int throatPin = 36;
 
 // Fixed-size circular buffer
 static EMGSample emgBuffer[EMG_BUFFER_SIZE];
@@ -18,13 +19,14 @@ static portMUX_TYPE emgMux = portMUX_INITIALIZER_UNLOCKED;
 
 
 // Initialize EMG capture
-void emgCaptureBegin(int raw, int env) {
-
+void emgCaptureBegin(int raw, int env, int throat) {
     rawPin = raw;
     envPin = env;
+    throatPin = throat;
 
     pinMode(rawPin, INPUT);
     pinMode(envPin, INPUT);
+    pinMode(throatPin, INPUT);
 
     portENTER_CRITICAL(&emgMux);
 
@@ -39,11 +41,12 @@ void emgCaptureBegin(int raw, int env) {
 
 // Capture one EMG sample
 void emgCaptureSample() {
-
     EMGSample sample;
 
     sample.rawValue = analogRead(rawPin);
     sample.envValue = analogRead(envPin);
+    sample.throatValue = analogRead(throatPin);
+
     sample.timestampUs = micros();
 
     portENTER_CRITICAL(&emgMux);

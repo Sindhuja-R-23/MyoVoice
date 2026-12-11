@@ -154,28 +154,54 @@ void setupSpeaker() {
 // =====================================
 // 8. SENSOR HTTP ENDPOINT
 // =====================================
-
 void handleSensors() {
 
-  int throat = analogRead(throatPin);
-  int emgEnv = analogRead(emgEnvPin);
-  int emgRaw = analogRead(emgRawPin);
 
-  String json = "{";
 
-  json += "\"throat\":" + String(throat) + ",";
-  json += "\"emg_env\":" + String(emgEnv) + ",";
-  json += "\"emg_raw\":" + String(emgRaw);
+    EMGSample latestSample;
 
-  json += "}";
+    // Get the latest stored EMG sample
+    if (emgCopyBuffer(&latestSample, 1) != 1) {
+        server.send(
+            503,
+            "text/plain",
+            "EMG data not available"
+        );
+        return;
+    }
 
-  server.send(
-      200,
-      "application/json",
-      json
-  );
+    // Keep the existing throat sensor reading
+    int throat = latestSample.throatValue;
+
+    String json = "{";
+
+    json += "\"throat\":" + String(throat) + ",";
+    json += "\"emg_env\":" + String(latestSample.envValue) + ",";
+    json += "\"emg_raw\":" + String(latestSample.rawValue);
+
+    json += "}";
+
+    server.send(
+        200,
+        "application/json",
+        json
+    );
 }
+// Diagnostics endpoint
+void handleDiagnostics() {
 
+    uint32_t bufferOverruns = emgGetOverrunCount();
+    uint32_t traceDrops = traceDroppedSamples;
+
+    String json = "{";
+
+    json += "\"buffer_overruns\":" + String(bufferOverruns) + ",";
+    json += "\"trace_dropped_samples\":" + String(traceDrops);
+
+    json += "}";
+
+    server.send(200, "application/json", json);
+}
 // =====================================
 // 9. AUDIO QUEUE HELPER
 // =====================================
@@ -496,9 +522,10 @@ void connectWiFi() {
 void captureTask(void *parameter) {
 
   emgCaptureBegin(
-      emgRawPin,
-      emgEnvPin
-  );
+    emgRawPin,
+    emgEnvPin,
+    throatPin
+);
 
   TickType_t lastWakeTime = xTaskGetTickCount();
 
@@ -619,6 +646,11 @@ if (traceQueue == NULL) {
       HTTP_GET,
       handleSensors
   );
+  server.on(
+    "/diagnostics",
+    HTTP_GET,
+    handleDiagnostics
+);
 
   // Audio endpoint.
   server.on(
