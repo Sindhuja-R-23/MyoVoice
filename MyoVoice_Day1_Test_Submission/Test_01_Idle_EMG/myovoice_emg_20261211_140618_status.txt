@@ -1,0 +1,8 @@
+CSV file: myovoice_emg_20261211_140618.csv
+Requested duration: 60.000 s
+Rows recorded: 59996
+First sample index: 0
+Last sample index: 59995
+Missing indices within received stream: 0
+Estimated effective rate: 1000.01 samples/s
+Note: this recorder cannot count samples dropped before the logger queue; compare sample-index gaps and firmware queue-drop count separately.
