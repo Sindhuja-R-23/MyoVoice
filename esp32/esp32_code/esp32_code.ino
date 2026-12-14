@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "emg_capture.h"
+#include "utterance_detector.h"
 #include "secrets.h"
 
 // =====================================
@@ -26,8 +27,8 @@ const int emgRawPin = 34;
 // =====================================
 
 #define I2S_BCLK 26
-#define I2S_LRC  25
-#define I2S_DIN  27
+#define I2S_LRC 25
+#define I2S_DIN 27
 
 #define AUDIO_SAMPLE_RATE 16000
 #define MAX_AUDIO_BYTES 2000000
@@ -50,6 +51,17 @@ TaskHandle_t loggerTaskHandle = NULL;
 QueueHandle_t traceQueue = NULL;
 
 volatile uint32_t traceDroppedSamples = 0;
+// =====================================
+// UTTERANCE DETECTOR CONFIGURATION
+// =====================================
+
+UtteranceConfig utteranceConfig = {
+    0,    // ENV threshold - set after calibration
+    50,   // Activation confirmation (ms)
+    300,  // Quiet period (ms)
+    5000, // Maximum duration (ms)
+    0     // Release threshold - set after calibration
+};
 
 const TickType_t EMG_SAMPLE_INTERVAL = pdMS_TO_TICKS(1);
 
@@ -90,15 +102,15 @@ size_t audioExpectedBytes = 0;
 void setupSpeaker() {
 
   i2s_chan_config_t channelConfig =
-      I2S_CHANNEL_DEFAULT_CONFIG(
-          I2S_NUM_0,
-          I2S_ROLE_MASTER
-      );
+    I2S_CHANNEL_DEFAULT_CONFIG(
+      I2S_NUM_0,
+      I2S_ROLE_MASTER);
 
   if (i2s_new_channel(
-          &channelConfig,
-          &txHandle,
-          NULL) != ESP_OK) {
+        &channelConfig,
+        &txHandle,
+        NULL)
+      != ESP_OK) {
 
     Serial.println("I2S channel creation failed");
     return;
@@ -107,13 +119,11 @@ void setupSpeaker() {
   i2s_std_config_t config = {
 
     .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(
-        AUDIO_SAMPLE_RATE
-    ),
+      AUDIO_SAMPLE_RATE),
 
     .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(
-        I2S_DATA_BIT_WIDTH_16BIT,
-        I2S_SLOT_MODE_MONO
-    ),
+      I2S_DATA_BIT_WIDTH_16BIT,
+      I2S_SLOT_MODE_MONO),
 
     .gpio_cfg = {
       .mclk = I2S_GPIO_UNUSED,
@@ -125,16 +135,15 @@ void setupSpeaker() {
       .invert_flags = {
         .mclk_inv = false,
         .bclk_inv = false,
-        .ws_inv = false
-      }
-    }
+        .ws_inv = false } }
   };
 
   config.slot_cfg.slot_mask = I2S_STD_SLOT_LEFT;
 
   if (i2s_channel_init_std_mode(
-          txHandle,
-          &config) != ESP_OK) {
+        txHandle,
+        &config)
+      != ESP_OK) {
 
     Serial.println("I2S initialization failed");
     return;
@@ -158,62 +167,61 @@ void handleSensors() {
 
 
 
-    EMGSample latestSample;
+  EMGSample latestSample;
 
-    // Get the latest stored EMG sample
-    if (emgCopyBuffer(&latestSample, 1) != 1) {
-        server.send(
-            503,
-            "text/plain",
-            "EMG data not available"
-        );
-        return;
-    }
-
-    // Keep the existing throat sensor reading
-    int throat = latestSample.throatValue;
-
-    String json = "{";
-
-    json += "\"throat\":" + String(throat) + ",";
-    json += "\"emg_env\":" + String(latestSample.envValue) + ",";
-    json += "\"emg_raw\":" + String(latestSample.rawValue);
-
-    json += "}";
-
+  // Get the latest stored EMG sample
+  if (emgCopyBuffer(&latestSample, 1) != 1) {
     server.send(
-        200,
-        "application/json",
-        json
-    );
+      503,
+      "text/plain",
+      "EMG data not available");
+    return;
+  }
+
+  // Keep the existing throat sensor reading
+  int throat = latestSample.throatValue;
+
+  String json = "{";
+
+  json += "\"throat\":" + String(throat) + ",";
+  json += "\"emg_env\":" + String(latestSample.envValue) + ",";
+  json += "\"emg_raw\":" + String(latestSample.rawValue);
+
+  json += "}";
+
+  server.send(
+    200,
+    "application/json",
+    json);
 }
 // Diagnostics endpoint
 void handleDiagnostics() {
 
-    uint32_t bufferOverruns = emgGetOverrunCount();
-    uint32_t traceDrops = traceDroppedSamples;
+  uint32_t bufferOverruns = emgGetOverrunCount();
+  uint32_t traceDrops = traceDroppedSamples;
+  uint32_t segmentOverflows = emgGetSegmentOverflowCount();
+  bool captureError = emgHasUtteranceError();
 
-    String json = "{";
+  String json = "{";
 
-    json += "\"buffer_overruns\":" + String(bufferOverruns) + ",";
-    json += "\"trace_dropped_samples\":" + String(traceDrops);
+  json += "\"buffer_overruns\":" + String(bufferOverruns) + ",";
+  json += "\"trace_dropped_samples\":" + String(traceDrops) + ",";
+  json += "\"segment_overflows\":" + String(segmentOverflows) + ",";
+  json += "\"capture_error\":" + String(captureError ? "true" : "false");
 
-    json += "}";
+  json += "}";
 
-    server.send(200, "application/json", json);
+  server.send(200, "application/json", json);
 }
 // =====================================
 // 9. AUDIO QUEUE HELPER
 // =====================================
 
 bool enqueueAudioChunk(
-    const uint8_t *data,
-    size_t length
-) {
+  const uint8_t *data,
+  size_t length) {
 
-  if (audioQueue == NULL ||
-      length == 0 ||
-      length > AUDIO_CHUNK_SIZE) {
+  if (audioQueue == NULL || length == 0 || length > AUDIO_CHUNK_SIZE) {
 
     return false;
   }
@@ -223,16 +231,15 @@ bool enqueueAudioChunk(
   chunk.length = length;
 
   memcpy(
-      chunk.data,
-      data,
-      length
-  );
+    chunk.data,
+    data,
+    length);
 
   return xQueueSend(
-      audioQueue,
-      &chunk,
-      portMAX_DELAY
-  ) == pdTRUE;
+           audioQueue,
+           &chunk,
+           portMAX_DELAY)
+         == pdTRUE;
 }
 
 // =====================================
@@ -246,9 +253,10 @@ void audioTask(void *parameter) {
   while (true) {
 
     if (xQueueReceive(
-            audioQueue,
-            &chunk,
-            portMAX_DELAY) == pdTRUE) {
+          audioQueue,
+          &chunk,
+          portMAX_DELAY)
+        == pdTRUE) {
 
       // End-of-audio marker
       if (chunk.length == 0) {
@@ -267,12 +275,11 @@ void audioTask(void *parameter) {
         size_t written = 0;
 
         esp_err_t result = i2s_channel_write(
-            txHandle,
-            chunk.data + offset,
-            chunk.length - offset,
-            &written,
-            portMAX_DELAY
-        );
+          txHandle,
+          chunk.data + offset,
+          chunk.length - offset,
+          &written,
+          portMAX_DELAY);
 
         if (result != ESP_OK || written == 0) {
 
@@ -313,12 +320,7 @@ void handleAudioRaw() {
 
     int contentLength = server.clientContentLength();
 
-    if (!speakerReady ||
-        audioQueue == NULL ||
-        contentLength <= 0 ||
-        contentLength > MAX_AUDIO_BYTES ||
-        (contentLength % 2 != 0) ||
-        !audioPlaybackComplete) {
+    if (!speakerReady || audioQueue == NULL || contentLength <= 0 || contentLength > MAX_AUDIO_BYTES || (contentLength % 2 != 0) || !audioPlaybackComplete) {
 
       Serial.println("Invalid or busy audio request");
 
@@ -335,9 +337,8 @@ void handleAudioRaw() {
     Serial.println("AUDIO_RECEIVE_STARTED");
 
     Serial.printf(
-        "Expected bytes: %u\n",
-        (unsigned)audioExpectedBytes
-    );
+      "Expected bytes: %u\n",
+      (unsigned)audioExpectedBytes);
   }
 
   // -----------------------------------
@@ -357,8 +358,8 @@ void handleAudioRaw() {
       if (audioStagingLength == AUDIO_CHUNK_SIZE) {
 
         if (!enqueueAudioChunk(
-                audioStaging,
-                audioStagingLength)) {
+              audioStaging,
+              audioStagingLength)) {
 
           audioReceiveOK = false;
 
@@ -380,9 +381,7 @@ void handleAudioRaw() {
 
   else if (raw.status == RAW_END) {
 
-    if (!audioReceiveOK ||
-        audioBytesReceived != audioExpectedBytes ||
-        audioStagingLength % 2 != 0) {
+    if (!audioReceiveOK || audioBytesReceived != audioExpectedBytes || audioStagingLength % 2 != 0) {
 
       audioReceiveOK = false;
 
@@ -395,8 +394,8 @@ void handleAudioRaw() {
     if (audioStagingLength > 0) {
 
       if (!enqueueAudioChunk(
-              audioStaging,
-              audioStagingLength)) {
+            audioStaging,
+            audioStagingLength)) {
 
         audioReceiveOK = false;
 
@@ -413,9 +412,10 @@ void handleAudioRaw() {
     endMarker.length = 0;
 
     if (xQueueSend(
-            audioQueue,
-            &endMarker,
-            portMAX_DELAY) != pdTRUE) {
+          audioQueue,
+          &endMarker,
+          portMAX_DELAY)
+        != pdTRUE) {
 
       audioReceiveOK = false;
 
@@ -453,26 +453,21 @@ void handleAudio() {
   if (!speakerReady) {
 
     server.send(
-        503,
-        "text/plain",
-        "Speaker not ready"
-    );
+      503,
+      "text/plain",
+      "Speaker not ready");
 
     return;
   }
 
-  if (!audioReceiveOK ||
-      !audioReceiveComplete ||
-      audioBytesReceived == 0 ||
-      audioBytesReceived != audioExpectedBytes) {
+  if (!audioReceiveOK || !audioReceiveComplete || audioBytesReceived == 0 || audioBytesReceived != audioExpectedBytes) {
 
     Serial.println("AUDIO_RECEIVE_FAILED");
 
     server.send(
-        400,
-        "text/plain",
-        "Audio receive failed"
-    );
+      400,
+      "text/plain",
+      "Audio receive failed");
 
     return;
   }
@@ -480,10 +475,9 @@ void handleAudio() {
   Serial.println("AUDIO_QUEUED");
 
   server.send(
-      200,
-      "text/plain",
-      "AUDIO_QUEUED"
-  );
+    200,
+    "text/plain",
+    "AUDIO_QUEUED");
 }
 
 // =====================================
@@ -495,9 +489,8 @@ void connectWiFi() {
   WiFi.mode(WIFI_STA);
 
   WiFi.begin(
-      WIFI_SSID,
-      WIFI_PASSWORD
-  );
+    WIFI_SSID,
+    WIFI_PASSWORD);
 
   Serial.println("Connecting to WiFi...");
 
@@ -518,54 +511,379 @@ void connectWiFi() {
 // =====================================
 // 14. EMG CAPTURE TASK
 // =====================================
+// =====================================
+// 14. EMG CAPTURE TASK
+// =====================================
+// =====================================
+// 14. EMG CAPTURE TASK
+// =====================================
+
+volatile bool rawSegmentLoggerReady = false;
 
 void captureTask(void *parameter) {
 
+  // Initialize EMG sensors and the rolling sample buffer.
   emgCaptureBegin(
     emgRawPin,
     emgEnvPin,
     throatPin
-);
+  );
+
+  // The logger must be available before segment detection is enabled.
+  if (!rawSegmentLoggerReady) {
+    Serial.println(
+      "WARNING: RAW SEGMENT LOGGER UNAVAILABLE - DETECTION DISABLED"
+    );
+  }
+
+  // Threshold 0 is intentionally rejected by the detector.
+  // Calibrate the ENV sensor and set a non-zero threshold first.
+  bool detectorReady = false;
+
+  if (rawSegmentLoggerReady) {
+    detectorReady = utteranceDetectorBegin(utteranceConfig);
+  }
+
+  if (!detectorReady) {
+    Serial.println(
+      "WARNING: UTTERANCE DETECTION DISABLED - CHECK LOGGER AND ENV THRESHOLD"
+    );
+  } else {
+    Serial.println("UTTERANCE_DETECTOR_READY");
+  }
+
+  bool segmentCaptureStarted = false;
 
   TickType_t lastWakeTime = xTaskGetTickCount();
 
   while (true) {
 
+    // Capture the current RAW, ENV and throat sensor readings.
     emgCaptureSample();
+
     EMGSample latestSample;
 
-if (emgCopyBuffer(&latestSample, 1) == 1) {
-  if (xQueueSend(traceQueue, &latestSample, 0) != pdTRUE) {
-    traceDroppedSamples++;
-  }
-}
+    if (emgCopyBuffer(&latestSample, 1) == 1) {
+
+      // ---------------------------------
+      // HANDLE CAPTURE OVERFLOW / FAILURE
+      // ---------------------------------
+
+      if (segmentCaptureStarted && emgHasUtteranceError()) {
+
+        Serial.println("ERROR: EMG_SEGMENT_CAPTURE_ERROR");
+
+        emgAbortUtterance();
+        utteranceDetectorAbort();
+
+        segmentCaptureStarted = false;
+      }
+
+      // ---------------------------------
+      // RUN THE UTTERANCE DETECTOR
+      // ---------------------------------
+
+      if (detectorReady) {
+
+        utteranceDetectorProcess(
+          latestSample.envValue,
+          latestSample.sampleIndex,
+          latestSample.timestampUs
+        );
+
+        // ---------------------------------
+        // CHECK ATTEMPT START
+        // ---------------------------------
+
+        uint32_t onsetSampleIndex = 0;
+
+        if (utteranceDetectorGetStarted(&onsetSampleIndex)) {
+
+          Serial.println("UTTERANCE_START_DETECTED");
+
+          segmentCaptureStarted =
+            emgBeginUtterance(onsetSampleIndex);
+
+          if (!segmentCaptureStarted) {
+
+            Serial.println("ERROR: RAW_SEGMENT_START_FAILED");
+
+            // Do not leave the detector ACTIVE when storage
+            // could not begin recording this attempt.
+            utteranceDetectorAbort();
+          } else {
+
+            Serial.printf(
+              "RAW_CAPTURE_STARTED_AT: %lu\n",
+              (unsigned long)onsetSampleIndex
+            );
+          }
+        }
+
+        // ---------------------------------
+        // CHECK ATTEMPT COMPLETION
+        // ---------------------------------
+
+        UtteranceSegment segment;
+
+        if (utteranceDetectorGetCompleted(&segment)) {
+
+          Serial.println("DETECTOR_SEGMENT_COMPLETED");
+
+          Serial.printf(
+            "DETECTOR_START_INDEX: %lu | DETECTOR_END_INDEX: %lu\n",
+            (unsigned long)segment.startSampleIndex,
+            (unsigned long)segment.endSampleIndex
+          );
+
+          if (segmentCaptureStarted) {
+
+            // emgCaptureSample() ran at the top of this loop.
+            // The storage buffer therefore includes samples through
+            // latestSample.sampleIndex, including the quiet-confirmation
+            // interval. Complete against the actual last stored sample.
+            if (emgCompleteUtterance(latestSample.sampleIndex)) {
+
+              Serial.println("RAW_SEGMENT_PRESERVED");
+
+              Serial.printf(
+                "RAW_CAPTURE_END_INDEX: %lu\n",
+                (unsigned long)latestSample.sampleIndex
+              );
+
+            } else {
+
+              Serial.println("ERROR: RAW_SEGMENT_COMPLETION_FAILED");
+
+              emgAbortUtterance();
+              utteranceDetectorAbort();
+            }
+
+          } else {
+
+            // A detector event without an active storage capture
+            // cannot produce a valid RAW segment.
+            Serial.println(
+              "ERROR: DETECTOR_COMPLETED_WITHOUT_RAW_CAPTURE"
+            );
+
+            emgAbortUtterance();
+            utteranceDetectorAbort();
+          }
+
+          segmentCaptureStarted = false;
+        }
+      }
+
+      // ---------------------------------
+      // EXISTING TRACE LOGGING
+      // ---------------------------------
+
+      if (traceQueue != NULL) {
+
+        if (xQueueSend(
+              traceQueue,
+              &latestSample,
+              0
+            ) != pdTRUE) {
+
+          traceDroppedSamples++;
+        }
+      }
+    }
 
     vTaskDelayUntil(
-        &lastWakeTime,
-        EMG_SAMPLE_INTERVAL
+      &lastWakeTime,
+      EMG_SAMPLE_INTERVAL
     );
   }
 }
-// EMG trace logger task
-void loggerTask(void *parameter) {
-  EMGSample sample;
 
-  Serial.println("TRACE_START");
-  Serial.println("index,timestamp_us,raw,env");
+
+// =====================================
+// EMG TRACE AND RAW SEGMENT LOGGER TASK
+// =====================================
+
+void loggerTask(void *parameter) {
+
+  const size_t CHUNK_SIZE = 64;
+
+  EMGSegmentSample rawChunk[CHUNK_SIZE];
+
+  uint32_t traceLogCounter = 0;
 
   while (true) {
-    if (xQueueReceive(traceQueue, &sample, portMAX_DELAY) == pdTRUE) {
-      Serial.printf(
-        "%lu,%lu,%u,%u\n",
-        (unsigned long)sample.sampleIndex,
-        (unsigned long)sample.timestampUs,
-        sample.rawValue,
-        sample.envValue
-      );
+
+    // ---------------------------------
+    // 1. DRAIN TRACE QUEUE
+    // ---------------------------------
+
+    EMGSample traceSample;
+
+    if (traceQueue != NULL) {
+
+      if (xQueueReceive(
+            traceQueue,
+            &traceSample,
+            0
+          ) == pdTRUE) {
+
+        traceLogCounter++;
+
+        // Print one sample out of every 10 to reduce Serial load.
+        if (traceLogCounter % 100 == 0) {
+
+          Serial.printf(
+            "TRACE,%lu,%lu,%u,%u,%u\n",
+            (unsigned long)traceSample.sampleIndex,
+            (unsigned long)traceSample.timestampUs,
+            traceSample.rawValue,
+            traceSample.envValue,
+            traceSample.throatValue
+          );
+        }
+      }
     }
+
+    // ---------------------------------
+    // 2. PROCESS COMPLETED RAW SEGMENT
+    // ---------------------------------
+
+    if (emgIsUtteranceReady()) {
+
+      size_t totalSamples = 0;
+
+      uint32_t firstIndex = 0;
+      uint32_t lastIndex = 0;
+
+      bool infoAvailable = emgGetUtteranceInfo(
+        &totalSamples,
+        &firstIndex,
+        &lastIndex
+      );
+
+      if (!infoAvailable || totalSamples == 0) {
+
+        Serial.println("ERROR: RAW_SEGMENT_INFO_UNAVAILABLE");
+
+        // Prevent a bad completed segment from blocking all
+        // future attempts indefinitely.
+        emgReleaseUtterance();
+
+      } else {
+
+        size_t offset = 0;
+
+        uint16_t minimum = 4095;
+        uint16_t maximum = 0;
+
+        uint32_t checksum = 0;
+
+        bool retrievalOK = true;
+
+        while (offset < totalSamples) {
+
+          size_t copied = emgReadUtteranceChunk(
+            offset,
+            rawChunk,
+            CHUNK_SIZE
+          );
+
+          if (copied == 0) {
+            retrievalOK = false;
+            break;
+          }
+
+          for (size_t i = 0; i < copied; i++) {
+
+            EMGSegmentSample sample = rawChunk[i];
+uint16_t value = sample.rawValue;
+
+            if (value < minimum) {
+              minimum = value;
+            }
+
+            if (value > maximum) {
+              maximum = value;
+            }
+
+            checksum = checksum * 31UL + value;
+          }
+
+          offset += copied;
+        }
+
+        // ---------------------------------
+        // 3. VERIFY AND RELEASE RAW SEGMENT
+        // ---------------------------------
+
+        if (retrievalOK && offset == totalSamples) {
+
+          Serial.println();
+          Serial.println("===== RAW SEGMENT VERIFIED =====");
+          Serial.println("SAMPLE_INDEX,TIMESTAMP_US,RAW_VALUE");
+
+for (size_t i = 0; i < totalSamples; i++) {
+    EMGSegmentSample sample;
+
+    if (emgReadUtteranceChunk(i, &sample, 1) == 1) {
+        Serial.printf(
+            "%lu,%lu,%u\n",
+            (unsigned long)sample.sampleIndex,
+            (unsigned long)sample.timestampUs,
+            (unsigned)sample.rawValue
+        );
+    }
+}
+
+          Serial.printf(
+            "FIRST_INDEX: %lu\n",
+            (unsigned long)firstIndex
+          );
+
+          Serial.printf(
+            "LAST_INDEX: %lu\n",
+            (unsigned long)lastIndex
+          );
+
+          Serial.printf(
+            "RAW_SAMPLE_COUNT: %u\n",
+            (unsigned)totalSamples
+          );
+
+          Serial.printf("RAW_MIN: %u\n", minimum);
+          Serial.printf("RAW_MAX: %u\n", maximum);
+
+          Serial.printf(
+            "RAW_CHECKSUM: %lu\n",
+            (unsigned long)checksum
+          );
+
+          Serial.println("RAW_DATA_RETRIEVAL_COMPLETE");
+
+          emgReleaseUtterance();
+
+          Serial.println("UTTERANCE_RELEASED");
+          Serial.println("================================");
+
+        } else {
+
+          Serial.println("ERROR: RAW_DATA_RETRIEVAL_FAILED");
+
+          // Release the failed segment so the capture task can
+          // recover and accept a later attempt. The failed segment
+          // is explicitly reported as lost, not as verified.
+          emgReleaseUtterance();
+
+          Serial.println("FAILED_SEGMENT_RELEASED");
+        }
+      }
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(1));
   }
 }
-// =====================================
+// =================================
 // 15. NETWORK TASK
 // =====================================
 
@@ -585,18 +903,17 @@ void networkTask(void *parameter) {
 
 void setup() {
 
- Serial.begin(460800);
+  Serial.begin(460800);
 
   analogReadResolution(12);
   // Create EMG trace queue
-traceQueue = xQueueCreate(
+  traceQueue = xQueueCreate(
     TRACE_QUEUE_LENGTH,
-    sizeof(EMGSample)
-);
+    sizeof(EMGSample));
 
-if (traceQueue == NULL) {
-  Serial.println("Trace queue creation failed");
-}
+  if (traceQueue == NULL) {
+    Serial.println("Trace queue creation failed");
+  }
 
   // Initialize speaker.
   setupSpeaker();
@@ -605,9 +922,8 @@ if (traceQueue == NULL) {
   if (speakerReady) {
 
     audioQueue = xQueueCreate(
-        AUDIO_QUEUE_LENGTH,
-        sizeof(AudioChunk)
-    );
+      AUDIO_QUEUE_LENGTH,
+      sizeof(AudioChunk));
 
     if (audioQueue == NULL) {
 
@@ -616,13 +932,12 @@ if (traceQueue == NULL) {
     } else {
 
       BaseType_t result = xTaskCreate(
-          audioTask,
-          "Audio Playback",
-          4096,
-          NULL,
-          2,
-          &audioTaskHandle
-      );
+        audioTask,
+        "Audio Playback",
+        4096,
+        NULL,
+        2,
+        &audioTaskHandle);
 
       if (result != pdPASS) {
 
@@ -642,62 +957,61 @@ if (traceQueue == NULL) {
 
   // Sensor endpoint.
   server.on(
-      "/sensors",
-      HTTP_GET,
-      handleSensors
-  );
+    "/sensors",
+    HTTP_GET,
+    handleSensors);
   server.on(
     "/diagnostics",
     HTTP_GET,
-    handleDiagnostics
-);
+    handleDiagnostics);
 
   // Audio endpoint.
   server.on(
-      "/audio",
-      HTTP_POST,
-      handleAudio,
-      handleAudioRaw
-  );
+    "/audio",
+    HTTP_POST,
+    handleAudio,
+    handleAudioRaw);
 
   // Root endpoint.
   server.on("/", HTTP_GET, []() {
-
     server.send(
-        200,
-        "text/plain",
-        "MyoVoice ESP32 is running"
-    );
+      200,
+      "text/plain",
+      "MyoVoice ESP32 is running");
   });
 
   server.begin();
 
   Serial.println("MYOVOICE_SERVER_READY");
-  // Start EMG trace logger task
-if (traceQueue != NULL) {
+  // Start the logger independently of the optional trace queue.
+  // It is also responsible for releasing completed RAW segments.
   BaseType_t loggerResult = xTaskCreate(
-      loggerTask,
-      "EMG Logger",
-      4096,
-      NULL,
-      1,
-      &loggerTaskHandle
+    loggerTask,
+    "EMG Logger",
+    4096,
+    NULL,
+    1,
+    &loggerTaskHandle
   );
 
-  if (loggerResult != pdPASS) {
-    Serial.println("Logger task creation failed");
+  rawSegmentLoggerReady = (loggerResult == pdPASS);
+
+  if (!rawSegmentLoggerReady) {
+    Serial.println(
+      "ERROR: EMG LOGGER TASK CREATION FAILED - UTTERANCE DETECTION WILL BE DISABLED"
+    );
+  } else {
+    Serial.println("EMG LOGGER TASK STARTED");
   }
-}
 
   // Start EMG capture task.
   BaseType_t captureResult = xTaskCreate(
-      captureTask,
-      "EMG Capture",
-      4096,
-      NULL,
-      3,
-      &captureTaskHandle
-  );
+    captureTask,
+    "EMG Capture",
+    4096,
+    NULL,
+    3,
+    &captureTaskHandle);
 
   if (captureResult != pdPASS) {
     Serial.println("EMG capture task creation failed");
@@ -705,13 +1019,12 @@ if (traceQueue != NULL) {
 
   // Start network task.
   BaseType_t networkResult = xTaskCreate(
-      networkTask,
-      "Network",
-      4096,
-      NULL,
-      2,
-      &networkTaskHandle
-  );
+    networkTask,
+    "Network",
+    4096,
+    NULL,
+    2,
+    &networkTaskHandle);
 
   if (networkResult != pdPASS) {
     Serial.println("Network task creation failed");
