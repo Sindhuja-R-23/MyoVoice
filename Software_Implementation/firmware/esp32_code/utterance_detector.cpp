@@ -1,3 +1,4 @@
+
 #include "utterance_detector.h"
 
 // ============================================================
@@ -17,6 +18,7 @@ static uint32_t lastActiveTimeUs = 0;
 static uint32_t lastActiveSampleIndex = 0;
 
 static uint32_t refractoryStartTimeUs = 0;
+static bool refractoryQuietStarted = false;
 
 static bool startEventReady = false;
 static uint32_t startedOnsetSampleIndex = 0;
@@ -43,10 +45,13 @@ static void clearDetectorEvents()
 // ENTER REFRACTORY STATE
 // ============================================================
 
-static void enterRefractory(uint32_t timestampUs)
+static void enterRefractory()
 {
     detectorState = UTTERANCE_REFRACTORY;
-    refractoryStartTimeUs = timestampUs;
+
+    // Start the quiet timer only when an actual quiet sample arrives.
+    refractoryStartTimeUs = 0;
+    refractoryQuietStarted = false;
 }
 
 
@@ -92,6 +97,7 @@ void utteranceDetectorReset()
     lastActiveSampleIndex = 0;
 
     refractoryStartTimeUs = 0;
+    refractoryQuietStarted = false;
 
     clearDetectorEvents();
 }
@@ -103,8 +109,7 @@ void utteranceDetectorReset()
 
 bool utteranceDetectorBegin(const UtteranceConfig &config)
 {
-    // Reject invalid thresholds and durations. A zero release threshold
-    // would make every sample look active because envValue >= 0 is true.
+    // Reject invalid thresholds and durations.
     if (
         config.envThreshold == 0 ||
         config.envThreshold > 4095 ||
@@ -159,7 +164,7 @@ void utteranceDetectorProcess(
 
 
     // --------------------------------------------------------
-    // IDLE: wait for the activation threshold.
+    // IDLE: wait for activation threshold.
     // --------------------------------------------------------
 
     if (detectorState == UTTERANCE_IDLE)
@@ -181,8 +186,6 @@ void utteranceDetectorProcess(
 
     if (detectorState == UTTERANCE_CANDIDATE)
     {
-        // Activation confirmation must remain above the activation
-        // threshold. The lower release threshold applies only after ACTIVE.
         if (!activationDetected)
         {
             detectorState = UTTERANCE_IDLE;
@@ -198,7 +201,7 @@ void utteranceDetectorProcess(
         {
             detectorState = UTTERANCE_ACTIVE;
 
-            // Preserve the first candidate sample as the utterance onset.
+            // Preserve the first candidate sample as the onset.
             utteranceStartTimeUs = candidateStartTimeUs;
             utteranceStartSampleIndex = candidateStartSampleIndex;
 
@@ -214,7 +217,7 @@ void utteranceDetectorProcess(
 
 
     // --------------------------------------------------------
-    // ACTIVE: track activity and detect utterance completion.
+    // ACTIVE: track activity and detect completion.
     // --------------------------------------------------------
 
     if (detectorState == UTTERANCE_ACTIVE)
@@ -225,28 +228,43 @@ void utteranceDetectorProcess(
             lastActiveSampleIndex = sampleIndex;
         }
 
-        // Maximum-duration protection. End at the current sample so the
-        // detector boundary matches the capture task's completed segment.
+        // Maximum-duration protection.
         if (
             (uint32_t)(timestampUs - utteranceStartTimeUs)
             >= maxDurationUs
         )
         {
             completeUtterance(sampleIndex, timestampUs);
-            if (releaseDetected) {
-                enterRefractory(timestampUs);
-            } else {
-                // The configured quiet interval has already elapsed.
-                // Re-arm now rather than requiring a second quiet interval.
-                detectorState = UTTERANCE_IDLE;
-                refractoryStartTimeUs = 0;
+
+            if (releaseDetected)
+            {
+                // Signal is still active; wait for quiet samples.
+                enterRefractory();
             }
+            else
+            {
+                // Preserve the quiet interval already elapsed.
+                const uint32_t quietElapsedUs =
+                    (uint32_t)(timestampUs - lastActiveTimeUs);
+
+                if (quietElapsedUs >= quietDurationUs)
+                {
+                    detectorState = UTTERANCE_IDLE;
+                    refractoryStartTimeUs = 0;
+                    refractoryQuietStarted = false;
+                }
+                else
+                {
+                    detectorState = UTTERANCE_REFRACTORY;
+                    refractoryStartTimeUs = lastActiveTimeUs;
+                    refractoryQuietStarted = true;
+                }
+            }
+
             return;
         }
 
-        // Complete after the signal remains below the release threshold
-        // for the configured quiet period. Include that quiet tail in the
-        // segment boundary so it matches the RAW capture completion index.
+        // Complete after the signal remains below release threshold.
         if (
             !releaseDetected &&
             (uint32_t)(timestampUs - lastActiveTimeUs)
@@ -254,11 +272,12 @@ void utteranceDetectorProcess(
         )
         {
             completeUtterance(sampleIndex, timestampUs);
-            // Quiet completion means the signal has already been quiet
-            // for quietDurationMs. Re-arm immediately to avoid dropping
-            // the next closely-spaced attempt.
+
+            // Quiet interval has already elapsed.
             detectorState = UTTERANCE_IDLE;
             refractoryStartTimeUs = 0;
+            refractoryQuietStarted = false;
+
             return;
         }
 
@@ -267,33 +286,38 @@ void utteranceDetectorProcess(
 
 
     // --------------------------------------------------------
-    // REFRACTORY: require a quiet interval before re-arming.
+    // REFRACTORY: require a complete quiet interval.
     // --------------------------------------------------------
 
     if (detectorState == UTTERANCE_REFRACTORY)
     {
-        // Any signal at/above the release threshold means activity is
-        // still present, so restart the quiet interval.
+        // Activity resets the quiet timer.
         if (releaseDetected)
         {
             refractoryStartTimeUs = 0;
+            refractoryQuietStarted = false;
             return;
         }
 
-        // Start measuring quiet time from the first quiet sample.
-        if (refractoryStartTimeUs == 0)
+        // Start timing at the first quiet sample.
+        // Boolean flag allows timestamp zero to be valid.
+        if (!refractoryQuietStarted)
         {
             refractoryStartTimeUs = timestampUs;
+            refractoryQuietStarted = true;
             return;
         }
 
+        // Check elapsed quiet time using rollover-safe subtraction.
         if (
             (uint32_t)(timestampUs - refractoryStartTimeUs)
             >= quietDurationUs
         )
         {
             detectorState = UTTERANCE_IDLE;
+
             refractoryStartTimeUs = 0;
+            refractoryQuietStarted = false;
         }
 
         return;
@@ -354,9 +378,8 @@ void utteranceDetectorAbort()
     lastActiveTimeUs = 0;
     lastActiveSampleIndex = 0;
 
-    // Require a fresh quiet interval before accepting another utterance.
-    detectorState = UTTERANCE_REFRACTORY;
-    refractoryStartTimeUs = 0;
+    // Require a fresh quiet interval after abort.
+    enterRefractory();
 }
 
 

@@ -50,7 +50,7 @@ class MQTTProtocolTests(unittest.TestCase):
 
             assembler.consume(topic, payload)
 
-            # MQTT QoS 1 may redeliver identical chunks.
+            # Simulate MQTT QoS 1 duplicate delivery.
             assembler.consume(topic, payload)
 
         return assembler.consume(
@@ -151,6 +151,101 @@ class MQTTProtocolTests(unittest.TestCase):
         self.assertEqual(len(rows), 4)
         self.assertIsNone(assembler.consume(end_topic, end_payload))
 
+    def test_interrupted_segment_can_be_retried_from_beginning(self):
+        samples = make_samples(8)
+        assembler = SegmentAssembler()
+        device = "esp32-test"
+        segment = "segment-retry"
+
+        start_topic = segment_topic(device, segment, "start")
+        start_payload = encode_payload(
+            make_start(device, segment, samples)
+        )
+
+        chunk_topic = segment_topic(device, segment, "chunk")
+        end_topic = segment_topic(device, segment, "end")
+
+        # First transmission: start and first chunk only.
+        assembler.consume(start_topic, start_payload)
+
+        assembler.consume(
+            chunk_topic,
+            encode_payload(make_chunk(segment, 0, samples[:4])),
+        )
+
+        # Simulate interruption and retry.
+        assembler.consume(start_topic, start_payload)
+
+        # Retransmit all chunks.
+        assembler.consume(
+            chunk_topic,
+            encode_payload(make_chunk(segment, 0, samples[:4])),
+        )
+
+        assembler.consume(
+            chunk_topic,
+            encode_payload(make_chunk(segment, 1, samples[4:])),
+        )
+
+        rows = assembler.consume(
+            end_topic,
+            encode_payload(make_end(segment, 2, 8)),
+        )
+
+        expected_rows = [
+            [
+                sample["sample_index"],
+                sample["timestamp_us"],
+                sample["emg_raw"],
+                sample["emg_env"],
+                sample["throat_adc"],
+            ]
+            for sample in samples
+        ]
+
+        self.assertEqual(rows, expected_rows)
+        self.assertNotIn((device, segment), assembler.pending)
+
+    def test_interrupted_retry_rejects_conflicting_chunk(self):
+        samples = make_samples(8)
+        assembler = SegmentAssembler()
+        device = "esp32-test"
+        segment = "segment-conflict-retry"
+
+        start_topic = segment_topic(device, segment, "start")
+        chunk_topic = segment_topic(device, segment, "chunk")
+
+        start_payload = encode_payload(
+            make_start(device, segment, samples)
+        )
+
+        # First transmission starts.
+        assembler.consume(start_topic, start_payload)
+
+        # First chunk is received.
+        assembler.consume(
+            chunk_topic,
+            encode_payload(make_chunk(segment, 0, samples[:4])),
+        )
+
+        # Simulate retry with the same segment ID.
+        assembler.consume(start_topic, start_payload)
+
+        # Change one sample in the retransmitted chunk.
+        changed_samples = [
+            dict(sample) for sample in samples[:4]
+        ]
+        changed_samples[0]["emg_raw"] += 1
+
+        # Conflicting retransmission must be rejected.
+        with self.assertRaisesRegex(ValueError, "conflicting content"):
+            assembler.consume(
+                chunk_topic,
+                encode_payload(
+                    make_chunk(segment, 0, changed_samples)
+                ),
+            )
+
     def test_discontinuous_indexes_rejected(self):
         samples = make_samples(4)
         assembler = SegmentAssembler()
@@ -174,8 +269,6 @@ class MQTTProtocolTests(unittest.TestCase):
                 segment_topic(device, segment, "end"),
                 encode_payload(make_end(segment, 1, 4)),
             )
-
-    # NEW TEST 1: Incomplete segments expire after timeout.
 
     def test_incomplete_segment_expires(self):
         current_time = [100.0]
@@ -202,8 +295,6 @@ class MQTTProtocolTests(unittest.TestCase):
 
         self.assertEqual(expired, [(device, segment)])
         self.assertEqual(len(assembler.pending), 0)
-
-    # NEW TEST 2: Receiving a chunk refreshes the timeout.
 
     def test_chunk_refreshes_incomplete_segment_timeout(self):
         current_time = [100.0]
@@ -240,8 +331,6 @@ class MQTTProtocolTests(unittest.TestCase):
 
         self.assertEqual(expired, [(device, segment)])
         self.assertEqual(len(assembler.pending), 0)
-
-    # NEW TEST 3: Pending segment capacity is limited.
 
     def test_pending_segment_capacity_limit(self):
         assembler = SegmentAssembler(max_pending_segments=1)
