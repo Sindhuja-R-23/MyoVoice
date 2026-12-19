@@ -998,8 +998,7 @@ uint16_t value = sample.rawValue;
         // ---------------------------------
 
         bool sequenceValid = retrievalOK && offset == totalSamples &&
-          lastIndex >= firstIndex &&
-          ((uint64_t)lastIndex - (uint64_t)firstIndex + 1ULL == totalSamples);
+          ((uint32_t)(lastIndex - firstIndex) + 1ULL == totalSamples);
 
         // Validate every sample before declaring or exporting the segment.
         uint32_t previousTimestamp = 0;
@@ -1009,9 +1008,12 @@ uint16_t value = sample.rawValue;
             sequenceValid = false;
             break;
           }
-          if (sample.sampleIndex != firstIndex + i) sequenceValid = false;
-          if (i > 0 && (uint32_t)(sample.timestampUs - previousTimestamp) == 0) {
-            sequenceValid = false;
+          if (sample.sampleIndex != firstIndex + static_cast<uint32_t>(i)) sequenceValid = false;
+          if (i > 0) {
+            const uint32_t deltaUs = sample.timestampUs - previousTimestamp;
+            if (deltaUs == 0 || deltaUs >= 0x80000000UL) {
+              sequenceValid = false;
+            }
           }
           previousTimestamp = sample.timestampUs;
         }
@@ -1047,28 +1049,49 @@ uint16_t value = sample.rawValue;
             Serial.printf("RAW_CHECKSUM: %lu\n", (unsigned long)checksum);
             Serial.println("RAW_DATA_RETRIEVAL_COMPLETE");
 
-            if (myoMqttTransportIsConnected()) {
-              char segmentId[40];
-              snprintf(segmentId, sizeof(segmentId), "%08lx-%08lx",
-                       (unsigned long)firstIndex, (unsigned long)lastIndex);
-              const bool mqttPublished = myoMqttPublishSegmentFromReader(
-                MYOVOICE_MQTT_DEVICE_ID,
-                segmentId,
-                totalSamples,
-                1000, // nominal capture rate; measure actual rate during bench validation
-                readSegmentSamplesForMqtt,
-                NULL,
-                myoMqttTransportPublish,
-                NULL
-              );
-              if (mqttPublished) {
-                Serial.printf("MQTT_SEGMENT_PUBLISHED: %s\n", segmentId);
-              } else {
-                mqttPublishFailureCount++;
-                Serial.printf("ERROR: MQTT_SEGMENT_PUBLISH_FAILED: %s\n", segmentId);
+            char segmentId[40];
+            snprintf(segmentId, sizeof(segmentId), "%08lx-%08lx",
+                     (unsigned long)firstIndex, (unsigned long)lastIndex);
+
+            // Keep the completed capture buffer locked until one complete
+            // start/chunk/end publication attempt succeeds, or retries expire.
+            // The logger task remains the sole owner of the PubSubClient.
+            const uint8_t MQTT_MAX_ATTEMPTS = 3;
+            bool mqttPublished = false;
+            for (uint8_t attempt = 1; attempt <= MQTT_MAX_ATTEMPTS; ++attempt) {
+              myoMqttTransportLoop();
+              if (myoMqttTransportIsConnected()) {
+                mqttPublished = myoMqttPublishSegmentFromReader(
+                  MYOVOICE_MQTT_DEVICE_ID,
+                  segmentId,
+                  totalSamples,
+                  1000, // nominal rate only; measure actual rate during bench validation
+                  readSegmentSamplesForMqtt,
+                  NULL,
+                  myoMqttTransportPublish,
+                  NULL
+                );
               }
-            } else {
-              Serial.println("MQTT_SEGMENT_NOT_PUBLISHED: BROKER_UNAVAILABLE");
+
+              if (mqttPublished) {
+                Serial.printf("MQTT_SEGMENT_PUBLISHED: %s (attempt %u)\n",
+                              segmentId, (unsigned)attempt);
+                break;
+              }
+
+              Serial.printf("MQTT_SEGMENT_RETRY: %s attempt %u/%u\n",
+                            segmentId, (unsigned)attempt,
+                            (unsigned)MQTT_MAX_ATTEMPTS);
+              if (attempt < MQTT_MAX_ATTEMPTS) {
+                // Allow the reconnect loop to run before retrying the full segment.
+                vTaskDelay(pdMS_TO_TICKS(1000));
+              }
+            }
+
+            if (!mqttPublished) {
+              mqttPublishFailureCount++;
+              Serial.printf("ERROR: MQTT_SEGMENT_RETRIES_EXHAUSTED: %s\n",
+                            segmentId);
             }
 
             emgReleaseUtterance();

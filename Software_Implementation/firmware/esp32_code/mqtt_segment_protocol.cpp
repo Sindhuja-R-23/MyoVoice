@@ -53,7 +53,7 @@ bool myoMqttPublishSegmentFromReader(
     EMGSegmentSample lastSample{};
     if (readSamples(0, &firstSample, 1, readContext) != 1 ||
         readSamples(sampleCount - 1, &lastSample, 1, readContext) != 1 ||
-        static_cast<uint64_t>(lastSample.sampleIndex) - firstSample.sampleIndex + 1ULL != sampleCount) {
+        static_cast<uint64_t>(static_cast<uint32_t>(lastSample.sampleIndex - firstSample.sampleIndex)) + 1ULL != sampleCount) {
         return false;
     }
 
@@ -130,11 +130,20 @@ bool myoMqttPublishSegmentFromReader(
 }
 
 namespace {
+struct ArrayReaderContext {
+    const EMGSegmentSample *samples;
+    size_t sampleCount;
+};
+
 size_t readArraySamples(size_t offset, EMGSegmentSample *destination,
                         size_t maxSamples, void *context) {
-    const auto *samples = static_cast<const EMGSegmentSample *>(context);
-    for (size_t i = 0; i < maxSamples; ++i) destination[i] = samples[offset + i];
-    return maxSamples;
+    if (destination == nullptr || context == nullptr) return 0;
+    const auto *reader = static_cast<const ArrayReaderContext *>(context);
+    if (reader->samples == nullptr || offset >= reader->sampleCount) return 0;
+    const size_t available = reader->sampleCount - offset;
+    const size_t count = maxSamples < available ? maxSamples : available;
+    for (size_t i = 0; i < count; ++i) destination[i] = reader->samples[offset + i];
+    return count;
 }
 }
 
@@ -146,9 +155,10 @@ bool myoMqttPublishSegment(
     uint32_t sampleRateHz,
     MyoMqttPublishFn publish,
     void *context) {
-    if (samples == nullptr) return false;
+    if (samples == nullptr || sampleCount == 0 ||
+        sampleCount > EMG_SEGMENT_MAX_SAMPLES) return false;
+    ArrayReaderContext reader{samples, sampleCount};
     return myoMqttPublishSegmentFromReader(
         deviceId, segmentId, sampleCount, sampleRateHz,
-        readArraySamples, const_cast<EMGSegmentSample *>(samples),
-        publish, context);
+        readArraySamples, &reader, publish, context);
 }
