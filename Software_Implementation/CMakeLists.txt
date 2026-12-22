@@ -37,6 +37,18 @@ target_include_directories(test_mqtt_segment_protocol PRIVATE
 )
 
 # ============================================================
+# MQTT DEADLINE TESTS
+# ============================================================
+
+add_executable(test_mqtt_deadline
+    tests/cpp/test_mqtt_deadline.cpp
+)
+
+target_include_directories(test_mqtt_deadline PRIVATE
+    firmware/esp32_code
+)
+
+# ============================================================
 # EMG CAPTURE TESTS
 # ============================================================
 
@@ -59,6 +71,7 @@ if(MSVC)
     target_compile_options(test_utterance_detector PRIVATE /W4 /permissive-)
     target_compile_options(test_emg_capture PRIVATE /W4 /permissive-)
     target_compile_options(test_mqtt_segment_protocol PRIVATE /W4 /permissive-)
+    target_compile_options(test_mqtt_deadline PRIVATE /W4 /permissive-)
 else()
     target_compile_options(test_utterance_detector PRIVATE
         -Wall -Wextra -Wpedantic -Wconversion
@@ -68,6 +81,9 @@ else()
     )
     target_compile_options(test_mqtt_segment_protocol PRIVATE
         -Wall -Wextra -Wpedantic -Wconversion
+    )
+    target_compile_options(test_mqtt_deadline PRIVATE
+    -Wall -Wextra -Wpedantic -Wconversion
     )
 endif()
 
@@ -80,3 +96,4 @@ enable_testing()
 add_test(NAME utterance_detector COMMAND test_utterance_detector)
 add_test(NAME emg_capture COMMAND test_emg_capture)
 add_test(NAME mqtt_segment_protocol COMMAND test_mqtt_segment_protocol)
+add_test(NAME mqtt_deadline COMMAND test_mqtt_deadline)

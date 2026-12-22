@@ -12,6 +12,7 @@
 #include "secrets.h"
 #if __has_include("mqtt_config.h")
 #include "mqtt_config.h"
+#include "mqtt_deadline.h"
 #endif
 #ifndef MYOVOICE_MQTT_DEVICE_ID
 #define MYOVOICE_MQTT_DEVICE_ID "myovoice-esp32"
@@ -1066,7 +1067,7 @@ uint16_t value = sample.rawValue;
 
             myoMqttTransportSetPublishDeadline(mqttDeadline);
 
-            while (static_cast<int32_t>(millis() - mqttDeadline) < 0) {
+            while (!myoMqttDeadlineExpired(millis(), mqttDeadline)) {
               attempt++;
 
               // Process the MQTT client and allow its reconnect schedule to run.

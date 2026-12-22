@@ -1,5 +1,5 @@
-
 #include "mqtt_transport_adapter.h"
+#include "mqtt_deadline.h"
 
 #if __has_include(<WiFi.h>) && __has_include(<PubSubClient.h>) && __has_include("mqtt_config.h")
 
@@ -36,6 +36,12 @@ bool deadlineExpired() {
     if (!publishDeadlineEnabled) {
         return false;
     }
+
+    return myoMqttDeadlineExpired(
+        millis(),
+        publishDeadlineMs
+    );
+}
 
     // Signed subtraction safely handles millis() rollover
     // for deadlines shorter than half the uint32_t range.
