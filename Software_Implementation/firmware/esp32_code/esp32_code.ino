@@ -3,6 +3,7 @@
 #include <WebServer.h>
 #include <driver/i2s_std.h>
 #include <string.h>
+#include <esp_system.h>
 
 #include "emg_capture.h"
 #include "utterance_detector.h"
@@ -60,6 +61,7 @@ QueueHandle_t traceQueue = NULL;
 
 volatile uint32_t traceDroppedSamples = 0;
 volatile uint32_t mqttPublishFailureCount = 0;
+uint32_t mqttBootSessionId = 0;
 // =====================================
 // UTTERANCE DETECTOR CONFIGURATION
 // =====================================
@@ -1050,16 +1052,26 @@ uint16_t value = sample.rawValue;
             Serial.println("RAW_DATA_RETRIEVAL_COMPLETE");
 
             char segmentId[40];
-            snprintf(segmentId, sizeof(segmentId), "%08lx-%08lx",
+            snprintf(segmentId, sizeof(segmentId), "%08lx-%08lx-%08lx",
+                     (unsigned long)mqttBootSessionId,
                      (unsigned long)firstIndex, (unsigned long)lastIndex);
 
-            // Keep the completed capture buffer locked until one complete
-            // start/chunk/end publication attempt succeeds, or retries expire.
+            // Keep the completed capture buffer locked while MQTT reconnects
+            // and retries this complete segment, but never beyond 30 seconds.
             // The logger task remains the sole owner of the PubSubClient.
-            const uint8_t MQTT_MAX_ATTEMPTS = 3;
+            const uint32_t MQTT_RETRY_DEADLINE_MS = 30000UL;
+            const uint32_t mqttDeadline = millis() + MQTT_RETRY_DEADLINE_MS;
             bool mqttPublished = false;
-            for (uint8_t attempt = 1; attempt <= MQTT_MAX_ATTEMPTS; ++attempt) {
+            uint32_t attempt = 0;
+
+            myoMqttTransportSetPublishDeadline(mqttDeadline);
+
+            while (static_cast<int32_t>(millis() - mqttDeadline) < 0) {
+              attempt++;
+
+              // Process the MQTT client and allow its reconnect schedule to run.
               myoMqttTransportLoop();
+
               if (myoMqttTransportIsConnected()) {
                 mqttPublished = myoMqttPublishSegmentFromReader(
                   MYOVOICE_MQTT_DEVICE_ID,
@@ -1074,23 +1086,20 @@ uint16_t value = sample.rawValue;
               }
 
               if (mqttPublished) {
-                Serial.printf("MQTT_SEGMENT_PUBLISHED: %s (attempt %u)\n",
-                              segmentId, (unsigned)attempt);
+                Serial.printf("MQTT_SEGMENT_PUBLISHED: %s (attempt %lu)\n",
+                              segmentId, (unsigned long)attempt);
                 break;
               }
 
-              Serial.printf("MQTT_SEGMENT_RETRY: %s attempt %u/%u\n",
-                            segmentId, (unsigned)attempt,
-                            (unsigned)MQTT_MAX_ATTEMPTS);
-              if (attempt < MQTT_MAX_ATTEMPTS) {
-                // Allow the reconnect loop to run before retrying the full segment.
-                vTaskDelay(pdMS_TO_TICKS(1000));
-              }
+              // Retry at a controlled rate while the original deadline remains active.
+              vTaskDelay(pdMS_TO_TICKS(1000));
             }
+
+            myoMqttTransportClearPublishDeadline();
 
             if (!mqttPublished) {
               mqttPublishFailureCount++;
-              Serial.printf("ERROR: MQTT_SEGMENT_RETRIES_EXHAUSTED: %s\n",
+              Serial.printf("ERROR: MQTT_SEGMENT_DEADLINE_EXPIRED: %s\n",
                             segmentId);
             }
 
@@ -1141,6 +1150,10 @@ void networkTask(void *parameter) {
 void setup() {
 
   Serial.begin(460800);
+
+  mqttBootSessionId = esp_random();
+  Serial.printf("MQTT_BOOT_SESSION_ID: %08lx\n",
+                (unsigned long)mqttBootSessionId);
 
   analogReadResolution(12);
   // Create EMG trace queue
