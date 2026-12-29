@@ -82,6 +82,7 @@ const TickType_t EMG_SAMPLE_INTERVAL = pdMS_TO_TICKS(1);
 // =====================================
 
 #define AUDIO_CHUNK_SIZE 512
+#define AUDIO_STAGING_SIZE 256
 #define AUDIO_QUEUE_LENGTH 8
 
 struct AudioChunk {
@@ -91,7 +92,7 @@ struct AudioChunk {
 
 QueueHandle_t audioQueue = NULL;
 
-static uint8_t audioStaging[AUDIO_CHUNK_SIZE];
+static uint8_t audioStaging[AUDIO_STAGING_SIZE];
 static size_t audioStagingLength = 0;
 
 volatile bool audioPlaybackComplete = true;
@@ -516,7 +517,7 @@ void handleAudioRaw() {
 
       audioStaging[audioStagingLength++] = raw.buf[i];
 
-      if (audioStagingLength == AUDIO_CHUNK_SIZE) {
+      if (audioStagingLength == AUDIO_STAGING_SIZE) {
 
         if (!enqueueAudioChunk(
               audioStaging,

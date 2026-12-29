@@ -13,7 +13,11 @@ static int throatPin = 36;
 // RECENT SENSOR CIRCULAR BUFFER
 // =====================================
 
-static EMGSample emgBuffer[EMG_BUFFER_SIZE];
+static uint32_t emgSampleIndexes[EMG_BUFFER_SIZE];
+static uint32_t emgTimestampsUs[EMG_BUFFER_SIZE];
+static uint16_t emgRawValues[EMG_BUFFER_SIZE];
+static uint16_t emgEnvValues[EMG_BUFFER_SIZE];
+static uint16_t emgThroatValues[EMG_BUFFER_SIZE];
 
 static size_t bufferHead = 0;
 static size_t bufferCount = 0;
@@ -26,7 +30,11 @@ static uint32_t overrunCount = 0;
 // RAW UTTERANCE STORAGE
 // =====================================
 
-static EMGSegmentSample utteranceBuffer[EMG_SEGMENT_MAX_SAMPLES];
+static uint32_t utteranceSampleIndexes[EMG_SEGMENT_MAX_SAMPLES];
+static uint32_t utteranceTimestampsUs[EMG_SEGMENT_MAX_SAMPLES];
+static uint16_t utteranceRawValues[EMG_SEGMENT_MAX_SAMPLES];
+static uint16_t utteranceEnvValues[EMG_SEGMENT_MAX_SAMPLES];
+static uint16_t utteranceThroatValues[EMG_SEGMENT_MAX_SAMPLES];
 
 static size_t utteranceSampleCount = 0;
 
@@ -115,7 +123,11 @@ void emgCaptureSample()
     sample.sampleIndex = sampleIndex++;
 
     // Store the latest sample in the circular buffer.
-    emgBuffer[bufferHead] = sample;
+    emgSampleIndexes[bufferHead] = sample.sampleIndex;
+    emgTimestampsUs[bufferHead] = sample.timestampUs;
+    emgRawValues[bufferHead] = sample.rawValue;
+    emgEnvValues[bufferHead] = sample.envValue;
+    emgThroatValues[bufferHead] = sample.throatValue;
 
     bufferHead =
         (bufferHead + 1) % EMG_BUFFER_SIZE;
@@ -134,14 +146,13 @@ void emgCaptureSample()
     {
         if (utteranceSampleCount < EMG_SEGMENT_MAX_SAMPLES)
         {
-            EMGSegmentSample &segmentSample =
-    utteranceBuffer[utteranceSampleCount++];
+            const size_t index = utteranceSampleCount++;
 
-segmentSample.sampleIndex = sample.sampleIndex;
-            segmentSample.timestampUs = sample.timestampUs;
-            segmentSample.rawValue = sample.rawValue;
-            segmentSample.envValue = sample.envValue;
-            segmentSample.throatValue = sample.throatValue;
+            utteranceSampleIndexes[index] = sample.sampleIndex;
+            utteranceTimestampsUs[index] = sample.timestampUs;
+            utteranceRawValues[index] = sample.rawValue;
+            utteranceEnvValues[index] = sample.envValue;
+            utteranceThroatValues[index] = sample.throatValue;
 
             utteranceLastIndex = sample.sampleIndex;
         }
@@ -236,15 +247,19 @@ size_t emgCopyBuffer(
 
     for (size_t i = 0; i < copyCount; i++)
     {
-        destination[i] =
-            emgBuffer[(start + i) % EMG_BUFFER_SIZE];
+        size_t index = (start + i) % EMG_BUFFER_SIZE;
+
+        destination[i].sampleIndex = emgSampleIndexes[index];
+        destination[i].timestampUs = emgTimestampsUs[index];
+        destination[i].rawValue = emgRawValues[index];
+        destination[i].envValue = emgEnvValues[index];
+        destination[i].throatValue = emgThroatValues[index];
     }
 
     portEXIT_CRITICAL(&emgMux);
 
     return copyCount;
 }
-
 
 // =====================================
 // BEGIN UTTERANCE CAPTURE
@@ -335,14 +350,21 @@ bool emgBeginUtterance(
     // Copy pre-trigger and already-recorded samples.
     for (size_t i = 0; i < requestedCount; i++)
     {
-        EMGSample current =
-            emgBuffer[(startSlot + i) % EMG_BUFFER_SIZE];
+        const size_t currentSlot =
+            (startSlot + i) % EMG_BUFFER_SIZE;
+
+        EMGSample current;
+        current.sampleIndex = emgSampleIndexes[currentSlot];
+        current.timestampUs = emgTimestampsUs[currentSlot];
+        current.rawValue = emgRawValues[currentSlot];
+        current.envValue = emgEnvValues[currentSlot];
+        current.throatValue = emgThroatValues[currentSlot];
 
         // Ensure sample indexes are continuous and timestamps advance.
         const bool badIndex = current.sampleIndex != firstIndex + i;
         const uint32_t timestampDelta = (i > 0)
             ? static_cast<uint32_t>(current.timestampUs -
-                emgBuffer[(startSlot + i - 1) % EMG_BUFFER_SIZE].timestampUs)
+                emgTimestampsUs[(startSlot + i - 1) % EMG_BUFFER_SIZE])
             : 1U;
         const bool badTimestamp = (i > 0) &&
             (timestampDelta == 0 || timestampDelta >= 0x80000000UL);
@@ -357,11 +379,11 @@ bool emgBeginUtterance(
             return false;
         }
 
-        utteranceBuffer[i].sampleIndex = current.sampleIndex;
-        utteranceBuffer[i].timestampUs = current.timestampUs;
-        utteranceBuffer[i].rawValue = current.rawValue;
-        utteranceBuffer[i].envValue = current.envValue;
-        utteranceBuffer[i].throatValue = current.throatValue;
+        utteranceSampleIndexes[i] = current.sampleIndex;
+        utteranceTimestampsUs[i] = current.timestampUs;
+        utteranceRawValues[i] = current.rawValue;
+        utteranceEnvValues[i] = current.envValue;
+        utteranceThroatValues[i] = current.throatValue;
     }
 
     utteranceSampleCount = requestedCount;
@@ -544,7 +566,13 @@ size_t emgReadUtteranceChunk(
 
     for (size_t i = 0; i < copyCount; i++)
     {
-        destination[i] = utteranceBuffer[offset + i];
+        const size_t index = offset + i;
+
+        destination[i].sampleIndex = utteranceSampleIndexes[index];
+        destination[i].timestampUs = utteranceTimestampsUs[index];
+        destination[i].rawValue = utteranceRawValues[index];
+        destination[i].envValue = utteranceEnvValues[index];
+        destination[i].throatValue = utteranceThroatValues[index];
     }
 
     portEXIT_CRITICAL(&emgMux);

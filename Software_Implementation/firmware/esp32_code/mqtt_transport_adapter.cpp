@@ -43,13 +43,6 @@ bool deadlineExpired() {
     );
 }
 
-    // Signed subtraction safely handles millis() rollover
-    // for deadlines shorter than half the uint32_t range.
-    return static_cast<int32_t>(
-        millis() - publishDeadlineMs
-    ) >= 0;
-}
-
 bool connectBroker() {
 
     if (WiFi.status() != WL_CONNECTED) {
